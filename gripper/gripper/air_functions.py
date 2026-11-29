@@ -1,4 +1,10 @@
 import numpy as np
+import matplotlib
+import matplotlib.pyplot as plt
+import matplotlib.cm as cm
+import matplotlib.colors as mcolors
+from mpl_toolkits.mplot3d import Axes3D
+from pathlib import Path
 
 # Artificial vector field (collision scoring of the wedge), see avf.py
 try:
@@ -245,6 +251,177 @@ def center_of_rotation(air_pressures):
 
     return round(x, 4), round(y, 4)     # Units in [m]
 
+def score_wedge_by_manipulability(wedge: np.ndarray,q: np.ndarray,
+    R_gripper_to_jacobian: np.ndarray,
+    save_ellipse_plot: bool = True,
+    ellipse_save_path: str | Path = "manipulability_ellipse.png",
+    ellipse_scale: float = 0.3,
+    dpi: int = 150,
+) -> np.ndarray:
+    """
+    Score each candidate twist in *wedge* by how well the UR5e can execute it
+    at joint configuration *q*, returning a [0, 1]-normalised weight per row.
+ 
+    Parameters
+    wedge : (N, 6) or (0, 6) ndarray
+ 
+    q : (6,) ndarray
+        Current UR5e joint angles in radians:
+        [shoulder_pan, shoulder_lift, elbow, wrist_1, wrist_2, wrist_3].
+ 
+    R_gripper_to_jacobian : (3, 3) ndarray
+        Rotation matrix from gripper_scups_link into the Jacobian (base) frame.
+        Applied to both the v and w components of each twist before scoring.
+ 
+    save_ellipse_plot : bool
+        If True, compute the manipulability ellipse and save a figure to
+        *ellipse_save_path*.  Default False.
+ 
+    ellipse_save_path : str or Path
+        Output path for the ellipse figure (png / pdf / svg).
+        Only used when save_ellipse_plot is True.
+ 
+    ellipse_scale : float, optional
+        Visual scale factor for the ellipsoid size in the plot.
+ 
+    dpi : int, optional
+        Figure resolution.  Only used when save_ellipse_plot is True.
+    """
+    wedge = np.asarray(wedge, dtype=np.float64)
+    if wedge.shape[0] == 0:
+        return np.empty(0, dtype=np.float64)
+    if wedge.ndim != 2 or wedge.shape[1] != 6:
+        raise ValueError(f"wedge must be (N, 6), got {wedge.shape}")
+ 
+    q = np.asarray(q, dtype=np.float64).ravel()
+    if q.shape != (6,):
+        raise ValueError(f"q must be (6,), got {q.shape}")
+ 
+    R = np.asarray(R_gripper_to_jacobian, dtype=np.float64)
+    if R.shape != (3, 3):
+        raise ValueError(f"R_gripper_to_jacobian must be (3, 3), got {R.shape}")
+
+    # UR5e Modified-DH parameters: [alpha_{i-1}, a_{i-1}, d_i, theta_off]
+    DH = np.array([
+        [0.0,          0.0,       0.1625,  0.0],
+        [np.pi / 2,    0.0,       0.0,     0.0],
+        [0.0,         -0.4250,    0.0,     0.0],
+        [0.0,         -0.3922,    0.1333,  0.0],
+        [np.pi / 2,    0.0,       0.0997,  0.0],
+        [-np.pi / 2,   0.0,       0.0996,  0.0],
+    ], dtype=np.float64)
+ 
+    # Forward kinematics → joint frames
+    T = np.eye(4, dtype=np.float64)
+    frames = []
+    for (alpha, a, d, t_off), qi in zip(DH, q):
+        ct, st = np.cos(qi + t_off), np.sin(qi + t_off)
+        ca, sa = np.cos(alpha),      np.sin(alpha)
+        T = T @ np.array([
+            [ct,       -st,       0.0,  a      ],
+            [st * ca,   ct * ca, -sa,  -sa * d ],
+            [st * sa,   ct * sa,  ca,   ca * d ],
+            [0.0,       0.0,      0.0,  1.0    ],
+        ], dtype=np.float64)
+        frames.append(T.copy())
+ 
+    # Geometric Jacobian in the base frame  J = [Jv; Jw]  shape (6, 6)
+    p_ee = frames[-1][:3, 3]
+    J    = np.zeros((6, 6), dtype=np.float64)
+    for i in range(6):
+        z_i = frames[i - 1][:3, 2] if i > 0 else np.array([0.0, 0.0, 1.0])
+        p_i = frames[i - 1][:3, 3] if i > 0 else np.zeros(3)
+        J[:3, i] = np.cross(z_i, p_ee - p_i)
+        J[3:, i] = z_i
+ 
+    # Rotate all twists from gripper frame into the Jacobian frame at once.
+    # A twist [v; w] transforms as block_diag(R, R) @ [v; w].
+    R6 = np.zeros((6, 6), dtype=np.float64)
+    R6[:3, :3] = R
+    R6[3:, 3:] = R
+    wedge_base = (R6 @ wedge.T).T                                   # (N, 6)
+ 
+    # Directional manipulability:  score_i = ‖ J^T t̂_i ‖
+    norms      = np.linalg.norm(wedge_base, axis=1, keepdims=True)
+    norms      = np.where(norms < 1e-12, 1.0, norms)
+    wedge_unit = wedge_base / norms                                  # (N, 6)
+ 
+    raw_scores = np.linalg.norm(J.T @ wedge_unit.T, axis=0)         # (N,)
+ 
+    s_min, s_max = raw_scores.min(), raw_scores.max()
+    span = s_max - s_min
+    weights = (
+        np.ones(wedge.shape[0], dtype=np.float64) if span < 1e-12
+        else (raw_scores - s_min) / span
+    )
+ 
+    # plot and save the manipulability ellipse
+    if save_ellipse_plot:
+        U, sigma, _ = np.linalg.svd(J[:3, :], full_matrices=False)
+        w    = float(np.prod(sigma))
+        cond = sigma[0] / sigma[-1] if sigma[-1] > 1e-10 else np.inf
+ 
+        # Ellipsoid surface mesh — unit sphere stretched by sigma_i * scale
+        n = 50
+        u_grid = np.linspace(0, 2 * np.pi, n)
+        v_grid = np.linspace(0, np.pi, n)
+        sphere = np.vstack([
+            np.outer(np.cos(u_grid), np.sin(v_grid)).ravel(),
+            np.outer(np.sin(u_grid), np.sin(v_grid)).ravel(),
+            np.outer(np.ones_like(u_grid), np.cos(v_grid)).ravel(),
+        ])
+        pts = (U * (sigma * ellipse_scale)) @ sphere + p_ee[:, np.newaxis]
+        X = pts[0].reshape(n, n)
+        Y = pts[1].reshape(n, n)
+        Z = pts[2].reshape(n, n)
+ 
+        fig = plt.figure(figsize=(8, 7), facecolor="#0f0f0f")
+        ax  = fig.add_subplot(1, 1, 1, projection="3d")
+        ax.set_facecolor("#0f0f0f")
+ 
+        norm_z = mcolors.Normalize(vmin=Z.min(), vmax=Z.max())
+        ax.plot_surface(X, Y, Z, facecolors=cm.cool(norm_z(Z)),
+                        alpha=0.4, linewidth=0, antialiased=True)
+        ax.plot_wireframe(X, Y, Z, color="#44aacc", linewidth=0.25, alpha=0.2)
+ 
+        colors_axes = ["#ff4444", "#44ff88", "#4488ff"]
+        for i in range(3):
+            v_ax = U[:, i] * sigma[i] * ellipse_scale
+            ax.quiver(*p_ee, *v_ax, color=colors_axes[i], linewidth=2.0,
+                      arrow_length_ratio=0.12,
+                      label=f"σ{['₁','₂','₃'][i]} = {sigma[i]:.3f}")
+            ax.quiver(*p_ee, *(-v_ax), color=colors_axes[i], linewidth=2.0,
+                      arrow_length_ratio=0.0, alpha=0.45)
+ 
+        ax.scatter(*p_ee, color="white", s=50, zorder=10)
+ 
+        for pane in [ax.xaxis.pane, ax.yaxis.pane, ax.zaxis.pane]:
+            pane.fill = False
+            pane.set_edgecolor("#2a2a2a")
+        ax.tick_params(colors="#777777", labelsize=7)
+        ax.set_xlabel("X (m)", color="#888888", fontsize=8, labelpad=4)
+        ax.set_ylabel("Y (m)", color="#888888", fontsize=8, labelpad=4)
+        ax.set_zlabel("Z (m)", color="#888888", fontsize=8, labelpad=4)
+        ax.set_title(
+            f"Manipulability ellipse — UR5e\n"
+            f"w = {w:.4f}    cond(Jv) = {cond:.2f}    "
+            f"q = [{', '.join(f'{np.degrees(qi):.1f}°' for qi in q)}]",
+            color="white", fontsize=9, pad=10,
+        )
+        ax.legend(fontsize=8, loc="upper left",
+                  facecolor="#1a1a1a", edgecolor="#444444", labelcolor="white",
+                  framealpha=0.8)
+ 
+        plt.tight_layout()
+ 
+        save_path = Path(ellipse_save_path)
+        save_path.parent.mkdir(parents=True, exist_ok=True)
+        fig.savefig(save_path, dpi=dpi, bbox_inches="tight",
+                    facecolor=fig.get_facecolor())
+        plt.close(fig)
+        print(f"[score_wedge_by_manipulability] ellipse saved → {save_path.resolve()}")
+ 
+    return weights
 
 
 def weight_wedge_collision(wedge, R_wedge, points, point_maps, obstacles, point_radii=None,
@@ -283,8 +460,6 @@ def weight_wedge_collision(wedge, R_wedge, points, point_maps, obstacles, point_
 
 def main():
     pass
-
-
 
 if __name__ == '__main__':
     main()
