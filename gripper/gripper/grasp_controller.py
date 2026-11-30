@@ -38,6 +38,7 @@ from std_msgs.msg import Float64, Bool, String, Float32MultiArray, Int16MultiArr
 from visualization_msgs.msg import Marker, MarkerArray
 from gripper_msgs.srv import GripperVacuum, GripperFingers, GripperMultiplexer, SetArmGoal, GetArmPosition
 from gripper_msgs.action import GraspControl
+from sensor_msgs.msg import JointState
 
 # Self developed 
 from air_functions import * 
@@ -45,6 +46,14 @@ try:
     from avf_scene import AVFScene
 except ImportError:
     from gripper.avf_scene import AVFScene
+
+# manipulability
+import matplotlib.pyplot as plt
+import matplotlib.cm as cm
+import matplotlib.colors as mcolors
+from mpl_toolkits.mplot3d import Axes3D
+from pathlib import Path
+from scipy.spatial.transform import Rotation
 
 class GraspController(Node):
     def __init__(self):
@@ -185,7 +194,26 @@ class GraspController(Node):
         self.start_time     = self.get_clock().now()
         self.state          = "approach"
         self.start_timer    = False
-        
+
+        # manipulability 
+        self._q = np.zeros(6)
+
+        self._joint_names = [
+            "shoulder_pan_joint",
+            "shoulder_lift_joint",
+            "elbow_joint",
+            "wrist_1_joint",
+            "wrist_2_joint",
+            "wrist_3_joint",
+        ]
+        self.create_subscription(JointState, "/joint_states", self._joint_state_callback, 10)
+
+    def _joint_state_callback(self, msg: JointState) -> None:
+        name_to_idx = {n: i for i, n in enumerate(msg.name)}
+        try:
+            self._q = np.array([msg.position[name_to_idx[n]] for n in self._joint_names], dtype=np.float64)
+        except KeyError:
+            pass    
 
      ## --- ROS SERVICES CALLBACKS (SERVER) ---
     def grasp_apple_callback(self, request, response):
@@ -636,6 +664,21 @@ class GraspController(Node):
         self.eef_point = position_vec
         self.eef_orientation = quat_vec
 
+
+    def _get_R_gripper_to_base(self) -> np.ndarray | None:
+        try:
+            tf = self._tf_buffer.lookup_transform(
+                "base_link",          # target frame  (Jacobian frame)
+                "gripper_scups_link", # source frame
+                rclpy.time.Time(),    # latest available
+            )
+        except Exception as e:
+            self.get_logger().warn(f"TF lookup failed: {e}", throttle_duration_sec=2.0)
+            return None
+
+        q = tf.transform.rotation
+        R = Rotation.from_quat([q.x, q.y, q.z, q.w]).as_matrix()  # (3, 3)
+        return R
 
     ## --- HANDY FUNCTIONS AND METHODS
    
