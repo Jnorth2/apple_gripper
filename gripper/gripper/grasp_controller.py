@@ -171,6 +171,12 @@ class GraspController(Node):
         self.declare_parameter("servo_gain_manipulability", 0.5)
         self.declare_parameter("servo_min_score", 0.05)         # below this: stop and close the gripper
         self.declare_parameter("servo_jacobian_frame", "base")  # UR DH base frame (NOT base_link)
+        # Manipulability log: one CSV per grasp (end-effector position + Jacobian each servo step)
+        # Default data_dir is the 'data' folder of the gripper source package (resolved through the
+        # symlink-install link of this script); override with -p data_dir:=/some/path
+        self.declare_parameter("log_manipulability_csv", True)
+        self.declare_parameter("data_dir", str(Path(__file__).resolve().parents[1] / "data"))
+        self.manip_csv_path = None                              # set per grasp by _start_manipulability_log()
         self.APPROACH_SPEED = 0.05                               # [m/s] along gripper +z
 
         self.use_avf = self.get_parameter("use_avf").value
@@ -239,6 +245,7 @@ class GraspController(Node):
     def grasp_apple_callback(self, request, response):
 
         self.get_logger().info("Activating grasping node")
+        self._start_manipulability_log()
         self.move_flag = True
         self.running = True     
         self.vacuum_flag = False
@@ -277,6 +284,7 @@ class GraspController(Node):
         Action server callback to execute the grasping action.
         """
         self.get_logger().info("Executing grasp action")
+        self._start_manipulability_log()
         self.move_flag = True
         self.running = True     
         self.vacuum_flag = False
@@ -592,7 +600,26 @@ class GraspController(Node):
             return ones
         r = tf.transform.rotation
         R = Rotation.from_quat([r.x, r.y, r.z, r.w]).as_matrix()
-        return score_wedge_by_manipulability(wedge, self._q, R, save_ellipse_plot=False)
+        return score_wedge_by_manipulability(wedge, self._q, R, csv_path=self.manip_csv_path)
+
+
+    def _start_manipulability_log(self):
+        """Start a new manipulability CSV for this grasp in data_dir (one file per grasp).
+
+        Leaves manip_csv_path as None (no logging) when log_manipulability_csv is off or the folder
+        can't be created.
+        """
+        self.manip_csv_path = None
+        if not self.get_parameter("log_manipulability_csv").value:
+            return
+        data_dir = Path(self.get_parameter("data_dir").value).expanduser()
+        try:
+            data_dir.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            self.get_logger().warn(f"Manipulability log: can't create {data_dir} ({exc}), not logging")
+            return
+        self.manip_csv_path = data_dir / time.strftime("manipulability_%Y%m%d_%H%M%S.csv")
+        self.get_logger().info(f"Manipulability log: {self.manip_csv_path}")
 
 
     def wedge_servo_twist(self):
