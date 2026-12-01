@@ -1,10 +1,6 @@
 import numpy as np
-import matplotlib
-import matplotlib.pyplot as plt
-import matplotlib.cm as cm
-import matplotlib.colors as mcolors
-from mpl_toolkits.mplot3d import Axes3D
 from pathlib import Path
+import csv
 
 # Artificial vector field (collision scoring of the wedge), see avf.py
 try:
@@ -256,15 +252,13 @@ def center_of_rotation(air_pressures, engage_threshold = 400):
 
     return round(x, 4), round(y, 4)     # Units in [m]
 
-def score_wedge_by_manipulability(wedge: np.ndarray,
+def score_wedge_by_manipulability(
+    wedge: np.ndarray,
     q: np.ndarray,
     R_gripper_to_jacobian: np.ndarray,
     manipulability_threshold: float = 0.04,
     condition_threshold: float = 20.0,
-    save_ellipse_plot: bool = True,
-    ellipse_save_path: str | Path = "manipulability_ellipse.png",
-    ellipse_scale: float = 0.3,
-    dpi: int = 150,
+    csv_path: str | Path | None = None,
 ) -> np.ndarray:
     """
     Score each candidate twist in *wedge* by how well the UR5e can execute it
@@ -388,71 +382,30 @@ def score_wedge_by_manipulability(wedge: np.ndarray,
         )
         weights = np.zeros(wedge.shape[0], dtype=np.float64)
  
-    # plot and save the manipulability ellipse
-    if save_ellipse_plot:
-        U, sigma, _ = np.linalg.svd(J[:3, :], full_matrices=False)
-        w    = float(np.prod(sigma))
-        cond = sigma[0] / sigma[-1] if sigma[-1] > 1e-10 else np.inf
+    # CSV layout (one row per call):
+    #   call_index | p_ee_x | p_ee_y | p_ee_z | J_00 … J_55  (36 values)
+    # J is stored row-major: J_00, J_01, …, J_05, J_10, …, J_55
+    # ------------------------------------------------------------------
+    if csv_path is not None:
+        csv_path = Path(csv_path)
+        write_header = not csv_path.exists() or csv_path.stat().st_size == 0
  
-        # Ellipsoid surface mesh — unit sphere stretched by sigma_i * scale
-        n = 50
-        u_grid = np.linspace(0, 2 * np.pi, n)
-        v_grid = np.linspace(0, np.pi, n)
-        sphere = np.vstack([
-            np.outer(np.cos(u_grid), np.sin(v_grid)).ravel(),
-            np.outer(np.sin(u_grid), np.sin(v_grid)).ravel(),
-            np.outer(np.ones_like(u_grid), np.cos(v_grid)).ravel(),
-        ])
-        pts = (U * (sigma * ellipse_scale)) @ sphere + p_ee[:, np.newaxis]
-        X = pts[0].reshape(n, n)
-        Y = pts[1].reshape(n, n)
-        Z = pts[2].reshape(n, n)
+        # Determine the next call index by counting existing data rows
+        call_index = 0
+        if csv_path.exists() and not write_header:
+            with open(csv_path, "r", newline="") as f:
+                call_index = sum(1 for row in csv.reader(f) if row) - 1  # subtract header
+            call_index = max(call_index, 0)
  
-        fig = plt.figure(figsize=(8, 7), facecolor="#0f0f0f")
-        ax  = fig.add_subplot(1, 1, 1, projection="3d")
-        ax.set_facecolor("#0f0f0f")
+        J_flat = J.ravel().tolist()           # 36 values, row-major
+        p_ee_list = p_ee.tolist()             # 3 values
  
-        norm_z = mcolors.Normalize(vmin=Z.min(), vmax=Z.max())
-        ax.plot_surface(X, Y, Z, facecolors=cm.cool(norm_z(Z)),
-                        alpha=0.4, linewidth=0, antialiased=True)
-        ax.plot_wireframe(X, Y, Z, color="#44aacc", linewidth=0.25, alpha=0.2)
- 
-        colors_axes = ["#ff4444", "#44ff88", "#4488ff"]
-        for i in range(3):
-            v_ax = U[:, i] * sigma[i] * ellipse_scale
-            ax.quiver(*p_ee, *v_ax, color=colors_axes[i], linewidth=2.0,
-                      arrow_length_ratio=0.12,
-                      label=f"σ{['₁','₂','₃'][i]} = {sigma[i]:.3f}")
-            ax.quiver(*p_ee, *(-v_ax), color=colors_axes[i], linewidth=2.0,
-                      arrow_length_ratio=0.0, alpha=0.45)
- 
-        ax.scatter(*p_ee, color="white", s=50, zorder=10)
- 
-        for pane in [ax.xaxis.pane, ax.yaxis.pane, ax.zaxis.pane]:
-            pane.fill = False
-            pane.set_edgecolor("#2a2a2a")
-        ax.tick_params(colors="#777777", labelsize=7)
-        ax.set_xlabel("X (m)", color="#888888", fontsize=8, labelpad=4)
-        ax.set_ylabel("Y (m)", color="#888888", fontsize=8, labelpad=4)
-        ax.set_zlabel("Z (m)", color="#888888", fontsize=8, labelpad=4)
-        ax.set_title(
-            f"Manipulability ellipse — UR5e\n"
-            f"w = {w:.4f}    cond(Jv) = {cond:.2f}    "
-            f"q = [{', '.join(f'{np.degrees(qi):.1f}°' for qi in q)}]",
-            color="white", fontsize=9, pad=10,
-        )
-        ax.legend(fontsize=8, loc="upper left",
-                  facecolor="#1a1a1a", edgecolor="#444444", labelcolor="white",
-                  framealpha=0.8)
- 
-        plt.tight_layout()
- 
-        save_path = Path(ellipse_save_path)
-        save_path.parent.mkdir(parents=True, exist_ok=True)
-        fig.savefig(save_path, dpi=dpi, bbox_inches="tight",
-                    facecolor=fig.get_facecolor())
-        plt.close(fig)
-        print(f"[score_wedge_by_manipulability] ellipse saved → {save_path.resolve()}")
+        with open(csv_path, "a", newline="") as f:
+            writer = csv.writer(f)
+            if write_header:
+                j_cols = [f"J_{r}{c}" for r in range(6) for c in range(6)]
+                writer.writerow(["call_index", "p_ee_x", "p_ee_y", "p_ee_z"] + j_cols)
+            writer.writerow([call_index] + p_ee_list + J_flat)
  
     return weights
 

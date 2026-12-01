@@ -48,10 +48,7 @@ except ImportError:
     from gripper.avf_scene import AVFScene
 
 # manipulability
-import matplotlib.pyplot as plt
-import matplotlib.cm as cm
-import matplotlib.colors as mcolors
-from mpl_toolkits.mplot3d import Axes3D
+import csv
 from pathlib import Path
 from scipy.spatial.transform import Rotation
 
