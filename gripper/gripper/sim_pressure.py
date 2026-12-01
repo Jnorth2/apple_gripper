@@ -8,10 +8,15 @@ Sensor geometry (upside-down equilateral triangle, viewed from below):
       O
      / \
     C   A
- (270°)(60°)
+ (300°)(60°)
 
   All three cups are SENSOR_RADIUS metres from the gripper TF origin,
   equally spaced at 120° with the flat edge at the top (C pointing down).
+  
+  
+  The angles are measured in the gripper frame's x-y plane (same as air_functions.py),
+  so the cups move and tilt with the gripper: p_cup = t + R * (r cos(phi), r sin(phi), 0).
+  Use gripper_frame:=gripper_scups_link so that plane is the plane of the cups.
 
 
 Usage
@@ -19,7 +24,7 @@ Usage
   # 1. Set apple position as node parameters, then run:
   ros2 run fake_pressure fake_pressure_node.py \\
       --ros-args \\
-      -p gripper_frame:=tool0 \\
+      -p gripper_frame:=gripper_scups_link \\
       -p world_frame:=world \\
       -p apple_x:=0.5 \\
       -p apple_y:=0.0 \\
@@ -37,7 +42,7 @@ from rclpy.node import Node
 from rclpy.duration import Duration
 
 from std_msgs.msg import Int16MultiArray, MultiArrayDimension, MultiArrayLayout
-from std_srvs.srv import Trigger
+from std_srvs.srv import Trigger, SetBool
 
 from tf2_ros import (Buffer,TransformListener,LookupException,ExtrapolationException,ConnectivityException)
 
@@ -63,6 +68,21 @@ def compute_pressure(dist_to_surface: float,
     contact onset (d = 0)        : ~90 % drop (clamped)
     deep contact (d < 0)         : exponential saturation → pressure_contact
     """
+    raw = pressure_noise_free(dist_to_surface, approach_radius, contact_depth_scale,
+                              pressure_far, pressure_contact)
+
+    noisy = raw + rng.gauss(0.0, noise_amplitude)
+    noisy = max(pressure_contact, min(pressure_far, noisy))
+
+    return int(round(noisy))
+
+
+def pressure_noise_free(dist_to_surface: float,
+                        approach_radius: float,
+                        contact_depth_scale: float,
+                        pressure_far: float,
+                        pressure_contact: float) -> float:
+    """Pressure curve of compute_pressure() without noise (see its docstring)."""
     pressure_range = pressure_far - pressure_contact
     contact_depth  = max(0.0, -dist_to_surface)
     in_contact     = dist_to_surface <= 0.0
@@ -81,12 +101,20 @@ def compute_pressure(dist_to_surface: float,
             drop_fraction = 0.90
 
     raw = pressure_far - pressure_range * drop_fraction
-    raw = max(pressure_contact, min(pressure_far, raw))
+    return max(pressure_contact, min(pressure_far, raw))
 
-    noisy = raw + rng.gauss(0.0, noise_amplitude)
-    noisy = max(pressure_contact, min(pressure_far, noisy))
 
-    return int(round(noisy))
+def rotate_by_quaternion(q, v):
+    """Rotate vector v = (x, y, z) by the unit quaternion q = (x, y, z, w)."""
+    qx, qy, qz, qw = q
+    vx, vy, vz = v
+    # v' = v + 2 * q_vec x (q_vec x v + w * v)
+    tx = 2.0 * (qy * vz - qz * vy)
+    ty = 2.0 * (qz * vx - qx * vz)
+    tz = 2.0 * (qx * vy - qy * vx)
+    return (vx + qw * tx + (qy * tz - qz * ty),
+            vy + qw * ty + (qz * tx - qx * tz),
+            vz + qw * tz + (qx * ty - qy * tx))
 
 
 class FakePressureNode(Node):
@@ -99,19 +127,24 @@ class FakePressureNode(Node):
     def __init__(self):
         super().__init__('fake_pressure_node')
 
-        self.declare_parameter('gripper_frame',       'tool0')
-        self.declare_parameter('world_frame',         'world')
+        self.declare_parameter('gripper_frame',       'gripper_scups_link')
+        self.declare_parameter('world_frame',         'amiga__base')
         self.declare_parameter('apple_x',             0.5)
         self.declare_parameter('apple_y',             0.0)
         self.declare_parameter('apple_z',             0.3)
         self.declare_parameter('apple_radius',        0.04)    # 80 mm
-        self.declare_parameter('sensor_radius',       0.20)    # 20 cm triangle
+        self.declare_parameter('sensor_radius',       0.032)    # 20 cm triangle
         self.declare_parameter('approach_radius',     0.005)   # 5 mm sigmoid trigger
         self.declare_parameter('contact_depth_scale', 0.015)
         self.declare_parameter('noise_amplitude',     2.0)
         self.declare_parameter('pressure_far',        1000.0)
-        self.declare_parameter('pressure_contact',    400.0)
-        self.declare_parameter('publish_rate_hz',     10.0)
+        self.declare_parameter('pressure_contact',    223.0)
+        self.declare_parameter('publish_rate_hz',     100.0)
+        self.declare_parameter('seal_pressure',         600.0)  # [hPa] match ENGAGEMENT_THRESHOLD
+        self.declare_parameter('seal_release_distance', 0.0)    # [m] e.g. 0.01 threshold for disengagement
+
+        self._sealed    = [False, False, False]   # per cup A, B, C
+        self._apple_key = None                    # apple params the seals belong to
 
         self._tf_buffer   = Buffer()
         self._tf_listener = TransformListener(self._tf_buffer, self)
@@ -122,6 +155,9 @@ class FakePressureNode(Node):
         self._timer   = None
         self._srv = self.create_service(Trigger,'fake_pressure/start',self._handle_start)
 
+        self.valve_srv = self.create_service(SetBool, 'microROS/toggle_valve', self.valve_cb)
+        self.actuation_srv = self.create_service(SetBool, 'microROS/actuate_odrive', self.actuation_cb)
+
         self.get_logger().info(
             'fake_pressure_node ready.\n'
             '  Call  ros2 service call /fake_pressure/start std_srvs/srv/Trigger {}\n'
@@ -130,6 +166,7 @@ class FakePressureNode(Node):
         )
 
     def _handle_start(self, _request, response):
+        self._sealed = [False, False, False]      # new grasp: no cup sealed
         if self._running:
             response.success = True
             response.message = 'Already publishing — no change.'
@@ -153,6 +190,18 @@ class FakePressureNode(Node):
         self.get_logger().info(response.message)
         return response
 
+    def valve_cb(self, request, response):
+        # Implementation for valve control
+        response.success = True
+        response.message = "Valve toggled."
+        return response
+
+    def actuation_cb(self, request, response):
+        # Implementation for actuation control
+        response.success = True
+        response.message = "Actuation requested."
+        return response
+
     def _publish(self):
         gripper_frame       = self.get_parameter('gripper_frame').value
         world_frame         = self.get_parameter('world_frame').value
@@ -166,6 +215,14 @@ class FakePressureNode(Node):
         noise_amplitude     = self.get_parameter('noise_amplitude').value
         pressure_far        = self.get_parameter('pressure_far').value
         pressure_contact    = self.get_parameter('pressure_contact').value
+        seal_pressure       = self.get_parameter('seal_pressure').value
+        seal_release        = self.get_parameter('seal_release_distance').value
+
+        # Moving the apple starts a new contact: drop any seals on the old one
+        apple_key = (apple_x, apple_y, apple_z, apple_radius)
+        if apple_key != self._apple_key:
+            self._sealed = [False, False, False]
+            self._apple_key = apple_key
 
         try:
             tf = self._tf_buffer.lookup_transform(
@@ -184,6 +241,8 @@ class FakePressureNode(Node):
         gx = tf.transform.translation.x
         gy = tf.transform.translation.y
         gz = tf.transform.translation.z
+        rot = tf.transform.rotation
+        q = (rot.x, rot.y, rot.z, rot.w)
 
         # ── Time of flight (gripper centre → apple centre, in mm) ─────────
         dx = gx - apple_x
@@ -192,27 +251,49 @@ class FakePressureNode(Node):
         tof_m  = math.sqrt(dx*dx + dy*dy + dz*dz)
         tof_mm = int(round(tof_m * 1000.0))
 
-        angles_deg = [60.0, 180.0, 270.0]   # a:60, b:180, c:270 from +X axis
+        angles_deg = [60.0, 180.0, 300.0]   # a:60, b:180, c:300 from the gripper +X axis
         sensor_names = ['a', 'b', 'c']
         rngs         = [_rng_a, _rng_b, _rng_c]
         pressures    = []
- 
-        for angle_deg, name, rng in zip(angles_deg, sensor_names, rngs):
+        dists        = []
+
+        for i, (angle_deg, name, rng) in enumerate(zip(angles_deg, sensor_names, rngs)):
             angle_rad = math.radians(angle_deg)
-            sx = gx + sensor_radius * math.cos(angle_rad)   # X = down
-            sy = gy + sensor_radius * math.sin(angle_rad)   # Y = right
-            sz = gz                                          # Z = approach axis, no offset
- 
+            # Cup offset in the gripper frame (cup plane z = 0), rotated into the world frame
+            ox, oy, oz = rotate_by_quaternion(
+                q, (sensor_radius * math.cos(angle_rad), sensor_radius * math.sin(angle_rad), 0.0))
+            sx = gx + ox
+            sy = gy + oy
+            sz = gz + oz
+
             # Distance from this sensor to the apple centre
             ddx = sx - apple_x
             ddy = sy - apple_y
             ddz = sz - apple_z
             dist_to_centre  = math.sqrt(ddx*ddx + ddy*ddy + ddz*ddz)
             dist_to_surface = dist_to_centre - apple_radius
- 
-            p = compute_pressure(dist_to_surface,approach_radius,contact_depth_scale,pressure_far,pressure_contact,noise_amplitude,rng)
+
+            # Only disengage based on a distance threshold, otherwise maintain engaged pressure
+            if seal_release > 0.0:
+                if self._sealed[i] and dist_to_surface > seal_release:
+                    self._sealed[i] = False
+                    self.get_logger().info(f'Cup {name.upper()} seal released '
+                                           f'({dist_to_surface * 1000:.1f} mm from the apple)')
+                elif not self._sealed[i] and pressure_noise_free(
+                        dist_to_surface, approach_radius, contact_depth_scale,
+                        pressure_far, pressure_contact) < seal_pressure:
+                    self._sealed[i] = True
+                    self.get_logger().info(f'Cup {name.upper()} sealed '
+                                           f'({dist_to_surface * 1000:.1f} mm from the apple)')
+            else:
+                self._sealed[i] = False
+
+            # A sealed cup reads full vacuum: as if touching, or lower if pressed in further
+            d_eff = min(dist_to_surface, 0.0) if self._sealed[i] else dist_to_surface
+            p = compute_pressure(d_eff,approach_radius,contact_depth_scale,pressure_far,pressure_contact,noise_amplitude,rng)
             pressures.append(p)
- 
+            dists.append(dist_to_surface)
+
         # Layout: [pressure_a, pressure_b, pressure_c, tof_mm]
         msg = Int16MultiArray()
         msg.layout = MultiArrayLayout()
@@ -228,7 +309,10 @@ class FakePressureNode(Node):
  
         self._pub.publish(msg)
  
-        self.get_logger().info(f'[pa={pressures[0]:4d}  pb={pressures[1]:4d}  'f'pc={pressures[2]:4d}  tof={tof_mm:5d} mm]',throttle_duration_sec=0.5,)
+        # '*' = sealed, (d) = cup distance to the apple surface [mm], negative = pressed in
+        cups = '  '.join(f'p{n}={p:4d}{"*" if s else " "}({d * 1000:+6.1f})'
+                         for n, p, s, d in zip(sensor_names, pressures, self._sealed, dists))
+        self.get_logger().info(f'[{cups}  tof={tof_mm:5d} mm]', throttle_duration_sec=0.5)
  
 def main(args=None):
     rclpy.init(args=args)

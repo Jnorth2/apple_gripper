@@ -64,7 +64,9 @@ class GraspController(Node):
         #-------------------------------- Node Parameters -------------------------------------#
         self.declare_parameter("gripper_type", "old")
         self.declare_parameter("grasp_strategy", "pressure") 
+        self.declare_parameter("is_sim", False)
         #The gripper type: old->alejo and finray. 
+        self.is_sim = self.get_parameter("is_sim").get_parameter_value().bool_value
         self.gripper_type = self.get_parameter("gripper_type").get_parameter_value().string_value
         #The grasp strategy: pressure->pressure servoing, time-> after set amount of time. 
         self.grasp_strategy = self.get_parameter("grasp_strategy").get_parameter_value().string_value
@@ -76,7 +78,7 @@ class GraspController(Node):
             self.suction_valve_service = "/microROS/toggle_valve"
             self.sensor_topic = "microROS/sensor_data"
             #Parameter
-            self.GRIPPER_HEIGHT = 0.19 # [m] Distance form 'tool0' to the center of the gripper with same height as engaged suctino cups
+            self.GRIPPER_HEIGHT = 0.195 # [m] Distance form 'tool0' to the center of the gripper with same height as engaged suctino cups
         else:
             self.finger_service_type = GripperFingers
             self.valve_service_type = GripperVacuum
@@ -122,6 +124,9 @@ class GraspController(Node):
         self.fingers_service_client = self.create_client(self.finger_service_type, self.finger_service)
         while not self.fingers_service_client.wait_for_service(timeout_sec=1.0):
             self.get_logger().info("Waiting for gripper finger server")
+
+        if self.is_sim:
+            self.start_sim_sensors = self.create_client(Trigger, 'fake_pressure/start')
         
         self.get_logger().info("All services Available!")
 
@@ -134,7 +139,7 @@ class GraspController(Node):
         self.timer = self.create_timer(0.01, self.timer_callback)
 
         # Parameters    
-        self.MAX_JOINT_SPEED = 2.0                  # Parameter to max out the joint speeds
+        self.MAX_JOINT_SPEED = 0.3               # Parameter to max out the joint speeds
         self.VACUUM_TRIGGER_DISTANCE = 100          # Distance to trigger vacuum during the approach
         self.ENGAGEMENT_THRESHOLD = 600             # Air pressure threshold to tell when a cup engaged
         #self.GRIPPER_HEIGHT = 0.19                  # [m] Distance form 'tool0' to the center of the gripper with same height as engaged suctino cups
@@ -155,6 +160,22 @@ class GraspController(Node):
         self.declare_parameter("avf_d_safe", 0.02)              # [m] closest allowed gap
         self.declare_parameter("avf_length_scale", 0.03)        # [m] how fast weight recovers
         self.declare_parameter("avf_ignore_object_ids", [""])
+        self.declare_parameter("servo_controller", "wedge") #Servo control ["wedge", "legacy"]
+        self.servo_controller = self.get_parameter("servo_controller").value
+        if self.servo_controller not in ("wedge", "legacy"):
+            raise ValueError(f"servo_controller must be 'wedge' or 'legacy', got '{self.servo_controller}'")
+        self.get_logger().info(f"Servo controller: {self.servo_controller}")
+        # Wedge servo controller parameters (only used when servo_controller == "wedge")
+        self.declare_parameter("servo_d_theta", 5.0)            # [deg] spacing of the wedge
+        self.declare_parameter("servo_wedge_angle", 60.0)       # [deg] half-width (1 cup); half that for 2
+        self.declare_parameter("servo_weight_type", "gaussian") # pressure weight: linear, gaussian, laplace
+        self.declare_parameter("servo_gain_pressure", 1.0)      # exponents in prod(w_i ** gain_i)
+        self.declare_parameter("servo_gain_collision", 1.0)
+        self.declare_parameter("servo_gain_manipulability", 0.5)
+        self.declare_parameter("servo_min_score", 0.05)         # below this: stop and close the gripper
+        self.declare_parameter("servo_jacobian_frame", "base")  # UR DH base frame (NOT base_link)
+        self.APPROACH_SPEED = 0.05                               # [m/s] along gripper +z
+
         self.use_avf = self.get_parameter("use_avf").value
         self.avf_scene = None
         if self.use_avf:
@@ -195,8 +216,9 @@ class GraspController(Node):
         self.state          = "approach"
         self.start_timer    = False
 
-        # manipulability 
+        # manipulability
         self._q = np.zeros(6)
+        self._q_received = False
 
         self._joint_names = [
             "shoulder_pan_joint",
@@ -212,6 +234,7 @@ class GraspController(Node):
         name_to_idx = {n: i for i, n in enumerate(msg.name)}
         try:
             self._q = np.array([msg.position[name_to_idx[n]] for n in self._joint_names], dtype=np.float64)
+            self._q_received = True
         except KeyError:
             pass    
 
@@ -264,6 +287,8 @@ class GraspController(Node):
         result = GraspControl.Result()
         feedback_msg = GraspControl.Feedback()
 
+        if self.is_sim:
+            self.start_sim_sensors.call_async(Trigger.Request())
 
         try:
             while rclpy.ok() and self.move_flag:
@@ -396,7 +421,7 @@ class GraspController(Node):
             if self.state == "approach":
                 msg.twist.linear.x = 0.0
                 msg.twist.linear.y = 0.0
-                msg.twist.linear.z = 0.2
+                msg.twist.linear.z = self.APPROACH_SPEED
                 msg.twist.angular.x = 0.0
                 msg.twist.angular.y = 0.0
                 msg.twist.angular.z = 0.0
@@ -445,29 +470,44 @@ class GraspController(Node):
             
             if self.state == "servoing" and self.grasp_strategy == "pressure":              
 
-                #TODO: Add backup for stoping servoing and just grasping apple.  
-                #TODO: Make manipulability aware or timeout on servo?
+                #TODO: timeout on servo?
 
-                # TRANSFORMATION CHOICE 1 (frame_id = 'tool0')              
-                # 1 - Transform with rotation matrix from 'scup frame' into 'tool0 frame
-                # speeds = np.array([0.1, 0.0, 0.0])
-                # angular_velocities = np.dot(self.ROT_MATRIX, speeds.T)
+                if self.servo_controller == "legacy":
+                    # Original servoing: rotate about the single best axis from the pressures,
+                    # pivoting about the center of rotation (frame_id = 'gripper_scups_link').
+                    angular_velocities = np.array([self.angular_speed_x, self.angular_speed_y, 0.0])
+                    position_vector = np.array([-self.cr_x, -self.cr_y, -self.GRIPPER_HEIGHT])
+                    linear_velocities = np.cross(angular_velocities, position_vector)
 
-                # TRANSFORMATION CHOICE 2 (frame_id = 'gripper_scups_link')
-                # 1 - NO need to perform the rotation transformation            
-                # angular_velocities = np.array([self.ref_angular_x, self.ref_angular_y, 0.0])
-                angular_velocities = np.array([self.angular_speed_x, self.angular_speed_y, 0.0])
+                    msg.twist.linear.x = linear_velocities[0]
+                    msg.twist.linear.y = linear_velocities[1]
+                    msg.twist.linear.z = linear_velocities[2]
+                    msg.twist.angular.x = angular_velocities[0]
+                    msg.twist.angular.y = angular_velocities[1]
+                    msg.twist.angular.z = angular_velocities[2]
+                    twist, reason = None, "legacy"
+                else:
+                    # Twist chosen from the wedge of axes weighted by pressure, collision and
+                    # manipulability. Each wedge row already contains the linear velocity that keeps
+                    # the center of rotation fixed, so it is published as is.
+                    twist, reason = self.wedge_servo_twist()
 
-                # In both cases, translation does need to be performed to obtain linear velocities
-                position_vector = np.array([-self.cr_x, -self.cr_y, -self.GRIPPER_HEIGHT])
-                linear_velocities = np.cross(angular_velocities, position_vector)
-
-                msg.twist.linear.x = linear_velocities[0]
-                msg.twist.linear.y = linear_velocities[1]
-                msg.twist.linear.z = linear_velocities[2]   
-                msg.twist.angular.x = angular_velocities[0]  
-                msg.twist.angular.y = angular_velocities[1]  
-                msg.twist.angular.z = angular_velocities[2]  
+                if twist is not None:
+                    msg.twist.linear.x, msg.twist.linear.y, msg.twist.linear.z = (float(x) for x in twist[:3])
+                    msg.twist.angular.x, msg.twist.angular.y, msg.twist.angular.z = (float(x) for x in twist[3:])
+                # elif reason == "no_cups": #this might be a bad idea
+                #     # Restarts approach if no suction cups engaged. 
+                #     msg.twist.linear.z = 0.0
+                #     self.move_flag=False
+                #     self.get_logger().info("Servoing: no cup firmly engaged, pressing forward",
+                #                            throttle_duration_sec=1.0)
+                elif reason == "low_score":
+                    # Every axis is blocked / too poor: stop and close the gripper with what is engaged
+                    self.get_logger().warn("Servoing: no acceptable axis in the wedge "
+                                           "(collision / manipulability), closing the gripper",
+                                           throttle_duration_sec=1.0)
+                    self.move_flag = False
+                # reason == "all_cups": zero twist, the all-engaged check below ends the grasp
 
             
             # Number of suction cups engaged before grasp
@@ -530,6 +570,77 @@ class GraspController(Node):
         return score.weights
 
 
+    def manipulability_weights(self, wedge):
+        """Manipulability weight for each axis in the wedge.
+
+        Looks up the rotation from 'gripper_scups_link' to the Jacobian frame (servo_jacobian_frame,
+        the UR DH base 'base', which is base_link rotated 180 deg about z) and scores each twist at
+        the current joint angles. Returns (N,) weights in [0, 1]; all ones when no joint state has
+        arrived yet or TF is not ready (can't tell, so no penalty).
+        """
+        n = len(wedge)
+        ones = np.ones(n)
+        if n == 0:
+            return ones
+        if not self._q_received:
+            self.get_logger().warn("Manipulability: no /joint_states yet, weights not applied",
+                                   throttle_duration_sec=5.0)
+            return ones
+        frame = self.get_parameter("servo_jacobian_frame").value
+        try:
+            tf = self.tf_buffer.lookup_transform(frame, "gripper_scups_link", rclpy.time.Time())
+        except TransformException as exc:
+            self.get_logger().warn(f"Manipulability: TF {frame} -> gripper_scups_link not ready ({exc}), "
+                                   "weights not applied", throttle_duration_sec=5.0)
+            return ones
+        r = tf.transform.rotation
+        R = Rotation.from_quat([r.x, r.y, r.z, r.w]).as_matrix()
+        return score_wedge_by_manipulability(wedge, self._q, R, save_ellipse_plot=False)
+
+
+    def wedge_servo_twist(self):
+        """Pressure-servo control step: build the wedge of axes from the current pressures, weight
+        it by pressure, collision and manipulability, and choose the twist to command.
+
+        Returns (twist, reason):
+            twist  (6,) [v; w] in 'gripper_scups_link' axes about tool0, or None
+            reason 'ok', 'no_cups' (no cup below ENGAGEMENT_THRESHOLD), 'all_cups' (all three
+                   engaged) or 'low_score' (best axis below servo_min_score -> stop and close)
+        """
+        g = self.get_parameter
+        pressures = self.air_averages
+        wedge = wedge_of_axes(pressures, d_theta=g("servo_d_theta").value,
+                              wedge_angle=g("servo_wedge_angle").value,
+                              gripper_height=self.GRIPPER_HEIGHT,
+                              engage_threshold=self.ENGAGEMENT_THRESHOLD)
+        if len(wedge) == 0:
+            n_engaged = sum(p < self.ENGAGEMENT_THRESHOLD for p in pressures)
+            return None, ("all_cups" if n_engaged == 3 else "no_cups")
+
+        weights = {
+            "pressure": weight_wedge_pressure(pressures, wedge, g("servo_weight_type").value),
+            "collision": self.avf_collision_weights(wedge),
+            "manipulability": self.manipulability_weights(wedge),
+        }
+        gains = {
+            "pressure": g("servo_gain_pressure").value,
+            "collision": g("servo_gain_collision").value,
+            "manipulability": g("servo_gain_manipulability").value,
+        }
+        speed = self.KP * np.linalg.norm(net_air_pressure(pressures))
+        twist, idx, score = choose_wedge_twist(wedge, weights, gains, speed,
+                                               g("servo_min_score").value)
+        if twist is None:
+            self.get_logger().warn(f"Servo wedge: best score {score.max():.3f} below "
+                                   f"servo_min_score {g('servo_min_score').value}",
+                                   throttle_duration_sec=1.0)
+            return None, "low_score"
+        self.get_logger().info(f"Servo wedge: axis {idx}/{len(wedge) - 1} (middle {len(wedge) // 2}), "
+                               f"score {score[idx]:.2f}, speed {speed:.3f} rad/s",
+                               throttle_duration_sec=1.0)
+        return twist, "ok"
+
+
     ## --- FUNCTIONS TRIGGERED BY TOPIC SUBSCRIBERS
     def tof_process(self, msg):
         """ This is a SUBSCRIBER to a topic
@@ -571,11 +682,11 @@ class GraspController(Node):
             self.get_logger().info(f"Updated Air Pressure: {self.air_averages} hPa")
 
             # Rotation axis and angle
-            axis, mag = axis_angle_rotation(self.air_averages)      # Response units in [radians]
-            self.get_logger().info(f"Rotation axis [deg]: {int(math.degrees(axis))}, Rotation angle [deg]: {int(math.degrees(mag))}") 
+            axis, mag = axis_angle_rotation(self.air_averages, engage_threshold=self.ENGAGEMENT_THRESHOLD)      # Response units in [radians]
+            self.get_logger().info(f"Rotation axis [deg]: {int(math.degrees(axis))}, Rotation angle [deg]: {int(math.degrees(mag))}")
 
             # Center of rotation
-            cr_x, cr_y = center_of_rotation(self.air_averages)      # Response units in [m]               
+            cr_x, cr_y = center_of_rotation(self.air_averages, engage_threshold=self.ENGAGEMENT_THRESHOLD)      # Response units in [m]
             self.get_logger().info(f"Center of Rotation [m]: {cr_x}, {cr_y}")    
 
             self.cr_x = cr_x
@@ -622,11 +733,11 @@ class GraspController(Node):
             #self.get_logger().info(f"Updated Air Pressure: {self.air_averages} hPa")
 
             # Rotation axis and angle
-            axis, mag = axis_angle_rotation(self.air_averages)      # Response units in [radians]
-            #self.get_logger().info(f"Rotation axis [deg]: {int(math.degrees(axis))}, Rotation angle [deg]: {int(math.degrees(mag))}") 
+            axis, mag = axis_angle_rotation(self.air_averages, engage_threshold=self.ENGAGEMENT_THRESHOLD)      # Response units in [radians]
+            #self.get_logger().info(f"Rotation axis [deg]: {int(math.degrees(axis))}, Rotation angle [deg]: {int(math.degrees(mag))}")
 
             # Center of rotation
-            cr_x, cr_y = center_of_rotation(self.air_averages)      # Response units in [m]               
+            cr_x, cr_y = center_of_rotation(self.air_averages, engage_threshold=self.ENGAGEMENT_THRESHOLD)      # Response units in [m]
             #self.get_logger().info(f"Center of Rotation [m]: {cr_x}, {cr_y}")    
 
             self.cr_x = cr_x

@@ -58,7 +58,8 @@ def axis_of_rotation(sum_vector):
 
     return theta
 
-def wedge_of_axes(air_pressures, d_theta = 1, wedge_angle = 60, gripper_height = 0.19):
+def wedge_of_axes(air_pressures, d_theta = 1, wedge_angle = 60, gripper_height = 0.19,
+                  engage_threshold = 400):
     """
     This function optains the wedge of possible axis to rotate the gipper which will rotate towards engaging 
     at least one more suction cup. 
@@ -79,6 +80,9 @@ def wedge_of_axes(air_pressures, d_theta = 1, wedge_angle = 60, gripper_height =
         The total angle of the wedge [deg].
     gripper_height : float
         Distance from 'tool0' to the plane of the suction cups [m] (GRIPPER_HEIGHT in grasp_controller).
+    engage_threshold : float
+        A cup is engaged when its pressure is below this [hPa] (ENGAGEMENT_THRESHOLD in
+        grasp_controller). Also passed to center_of_rotation() so the pivot uses the same cups.
 
 
     Returns
@@ -93,13 +97,12 @@ def wedge_of_axes(air_pressures, d_theta = 1, wedge_angle = 60, gripper_height =
         (no wedge defined).
 
     """
-    ENGAGE_THRESHOLD = 400      # Engagement reference [HPa]
     #get best rotation axis
     vsum = net_air_pressure(air_pressures)
     axis = axis_of_rotation(vsum)
 
     # Wedge margin
-    n_engaged = sum(p < ENGAGE_THRESHOLD for p in air_pressures)
+    n_engaged = sum(p < engage_threshold for p in air_pressures)
     if n_engaged == 1:
         half_width = np.radians(wedge_angle)
     elif n_engaged == 2:
@@ -115,7 +118,7 @@ def wedge_of_axes(air_pressures, d_theta = 1, wedge_angle = 60, gripper_height =
     w = np.column_stack((np.cos(angles), np.sin(angles), np.zeros(n_axes)))
 
     # Linear velocity so the center of rotation stays fixed
-    cr_x, cr_y = center_of_rotation(air_pressures)
+    cr_x, cr_y = center_of_rotation(air_pressures, engage_threshold=engage_threshold)
     position_vector = np.array([-cr_x, -cr_y, -gripper_height])
     v = np.cross(w, position_vector)
 
@@ -180,14 +183,15 @@ def weight_wedge_pressure(air_pressures, wedge, weight_type = 'linear', scale = 
     return weights
 
 
-def axis_angle_rotation(air_pressures):
+def axis_angle_rotation(air_pressures, engage_threshold = 400):
     """This method obtains an axis-angle representation from the three air-pressure readings
+    engage_threshold: a cup is engaged below this pressure [hPa]
     returns:    rotation_axis (rads)
 
     """
-    
+
     LOWEST_VACUUM = 223         # Reference Vacuum [hPa]
-    ENGAGE_THRESHOLD = 400      # Engagement reference [HPa]
+    ENGAGE_THRESHOLD = engage_threshold      # Engagement reference [HPa]
 
     # Obtain addition vector    
     # air_pressures = [air_press_A, air_press_B, air_press_C]
@@ -205,16 +209,17 @@ def axis_angle_rotation(air_pressures):
     return rotation_axis, rotation_magnitude
 
 
-def center_of_rotation(air_pressures):
+def center_of_rotation(air_pressures, engage_threshold = 400):
     """
     Method to translate the center of rotation to the intersection between (i) the line that connects
     the suction cups engaged and (ii) a line aligned with vsum.
+    engage_threshold: a cup is engaged below this pressure [hPa]
     """
     pA = air_pressures[0]
     pB = air_pressures[1]
     pC = air_pressures[2]
 
-    ENGAGE_THRESHOLD = 400
+    ENGAGE_THRESHOLD = engage_threshold
     SCUP_DISTANCE_TO_CENTER = 0.032     # [m] Distance from the center of the gripper to the center of the cup
     
     x = 0
@@ -456,6 +461,57 @@ def weight_wedge_collision(wedge, R_wedge, points, point_maps, obstacles, point_
     params = AVFParams(d_safe=d_safe, ignore_names=list(ignore_names))
     return score_wedge_collision(rotate_twists(wedge, R_wedge), points, point_maps, obstacles,
                                  params, point_radii, step, n_substeps, length_scale)
+
+
+def choose_wedge_twist(wedge, weights, gains=None, speed=1.0, min_score=0.05):
+    """
+    Select the twist to command from the weighted wedge of axes.
+
+    The weights are combined as a product with the gains as exponents:
+        score = prod_i( w_i ** gain_i )
+    This allows for manipulabiltiy or collisions to completely disreguard a direction. 
+
+    Parameters
+    ----------
+    wedge : numpy array
+        (N, 6) unit twists from wedge_of_axes() (||w|| = 1 per row).
+    weights : dict
+        name -> (N,) weights in [0, 1], same row order as the wedge
+        (e.g. 'pressure', 'collision', 'manipulability'). Values are clipped to [0, 1].
+    gains : dict or None
+        name -> exponent for that weight. Missing names default to 1.
+    speed : float
+        Scale applied to the chosen unit twist [rad/s], e.g. KP * ||vSum||.
+    min_score : float
+        If the best score is below this, no twist is returned (stop / close the gripper).
+
+    Returns
+    -------
+    twist : numpy array or None
+        (6,) [v; w] = speed * best row, in the wedge's frame. None if the wedge is empty or the
+        best score is below min_score.
+    index : int or None
+        Row of the wedge that was chosen (None when nothing was chosen).
+    score : numpy array
+        (N,) combined score of every axis, for logging / debugging.
+    """
+    wedge = np.asarray(wedge, dtype=np.float64)
+    n = wedge.shape[0] if wedge.size else 0
+    if n == 0:
+        return None, None, np.empty(0)
+
+    gains = gains or {}
+    score = np.ones(n)
+    for name, w in weights.items():
+        w = np.clip(np.asarray(w, dtype=np.float64), 0.0, 1.0)
+        if w.shape != (n,):
+            raise ValueError(f"weights['{name}'] must have shape ({n},), got {w.shape}")
+        score *= w ** gains.get(name, 1.0)
+
+    best = int(np.argmax(score))
+    if score[best] < min_score:
+        return None, None, score
+    return speed * wedge[best], best, score
 
 
 def main():
