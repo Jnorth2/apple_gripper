@@ -175,7 +175,9 @@ class GraspController(Node):
         # Default data_dir is the 'data' folder of the gripper source package (resolved through the
         # symlink-install link of this script); override with -p data_dir:=/some/path
         self.declare_parameter("log_manipulability_csv", True)
+        self.declare_parameter("log_weight_csv", True)
         self.declare_parameter("data_dir", str(Path(__file__).resolve().parents[1] / "data"))
+        self.weight_csv_path = None
         self.manip_csv_path = None                              # set per grasp by _start_manipulability_log()
         self.APPROACH_SPEED = 0.05                               # [m/s] along gripper +z
 
@@ -246,6 +248,7 @@ class GraspController(Node):
 
         self.get_logger().info("Activating grasping node")
         self._start_manipulability_log()
+        self._start_weight_log()
         self.move_flag = True
         self.running = True     
         self.vacuum_flag = False
@@ -285,6 +288,7 @@ class GraspController(Node):
         """
         self.get_logger().info("Executing grasp action")
         self._start_manipulability_log()
+        self._start_weight_log()
         self.move_flag = True
         self.running = True     
         self.vacuum_flag = False
@@ -621,6 +625,23 @@ class GraspController(Node):
         self.manip_csv_path = data_dir / time.strftime("manipulability_%Y%m%d_%H%M%S.csv")
         self.get_logger().info(f"Manipulability log: {self.manip_csv_path}")
 
+    def _start_weight_log(self):
+        """Start a new weight CSV for this grasp in data_dir (one file per grasp).
+
+        Leaves manip_csv_path as None (no logging) when log_manipulability_csv is off or the folder
+        can't be created.
+        """
+        self.weight_csv_path = None
+        if not self.get_parameter("log_weight_csv").value:
+            return
+        data_dir = Path(self.get_parameter("data_dir").value).expanduser()
+        try:
+            data_dir.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            self.get_logger().warn(f"Weight log: can't create {data_dir} ({exc}), not logging")
+            return
+        self.manip_csv_path = data_dir / time.strftime("weight_%Y%m%d_%H%M%S.csv")
+        self.get_logger().info(f"Weight log: {self.manip_csv_path}")
 
     def wedge_servo_twist(self):
         """Pressure-servo control step: build the wedge of axes from the current pressures, weight
@@ -662,6 +683,31 @@ class GraspController(Node):
         self.get_logger().info(f"Servo wedge: axis {idx}/{len(wedge) - 1} (middle {len(wedge) // 2}), "
                                f"score {score[idx]:.2f}, speed {speed:.3f} rad/s",
                                throttle_duration_sec=1.0)
+
+        weight_csv_path = self.weight_csv_path   
+        write_header = not weight_csv_path.exists() or weight_csv_path.stat().st_size == 0
+
+        call_index = 0
+        if not write_header:
+            with open(weight_csv_path, "r", newline="") as f:
+                data_rows = sum(1 for row in csv.reader(f) if row) - 1
+            call_index = max(data_rows // 4, 0)   # 4 rows written per call
+
+        N = len(wedge)
+        rows_to_write = {
+            "pressure":       weights["pressure"],
+            "collision":      weights["collision"],
+            "manipulability": weights["manipulability"],
+            "score":          score,
+        }
+
+        with open(weight_csv_path, "a", newline="") as f:
+            writer = csv.writer(f)
+            if write_header:
+                writer.writerow(["call_index", "weight_type"] + [f"w_{i}" for i in range(N)])
+            for weight_type, values in rows_to_write.items():
+                writer.writerow([call_index, weight_type] + list(values))
+
         return twist, "ok"
 
 
