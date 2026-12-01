@@ -95,7 +95,8 @@ def _node(pressures, collision=None, manip=None):
         get_logger=lambda: log,
         get_parameter=lambda n: SimpleNamespace(value=PARAMS[n]),
         avf_collision_weights=collision or (lambda w: np.ones(len(w))),
-        manipulability_weights=manip or (lambda w: np.ones(len(w))))
+        manipulability_weights=manip or (lambda w: np.ones(len(w))),
+        _log_weights=lambda *a: None)
     return node, log
 
 

@@ -259,6 +259,7 @@ def score_wedge_by_manipulability(
     manipulability_threshold: float = 0.04,
     condition_threshold: float = 20.0,
     csv_path: str | Path | None = None,
+    call_index: int | None = None,
 ) -> np.ndarray:
     """
     Score each candidate twist in *wedge* by how well the UR5e can execute it
@@ -286,6 +287,13 @@ def score_wedge_by_manipulability(
         If cond > threshold all weights are zeroed.  Default 20.0.
         Complements the Yoshikawa measure: a high condition number means
         the ellipsoid is very elongated even if its volume is non-zero.
+
+    csv_path : str or Path or None, optional
+        If given, append one row (call_index, end-effector position, Jacobian) to this CSV.
+
+    call_index : int or None, optional
+        Index written in the row. Pass a running counter from the caller; if None it is found
+        by counting the rows already in the file, which rereads the whole file every call.
  
     save_ellipse_plot : bool
         If True, compute the manipulability ellipse and save a figure to
@@ -390,12 +398,14 @@ def score_wedge_by_manipulability(
         csv_path = Path(csv_path)
         write_header = not csv_path.exists() or csv_path.stat().st_size == 0
  
-        # Determine the next call index by counting existing data rows
-        call_index = 0
-        if csv_path.exists() and not write_header:
-            with open(csv_path, "r", newline="") as f:
-                call_index = sum(1 for row in csv.reader(f) if row) - 1  # subtract header
-            call_index = max(call_index, 0)
+        # Use the caller's call_index when given (cheap). Otherwise count the existing data rows,
+        # which rereads the whole file every call and gets slower as the file grows.
+        if call_index is None:
+            call_index = 0
+            if csv_path.exists() and not write_header:
+                with open(csv_path, "r", newline="") as f:
+                    call_index = sum(1 for row in csv.reader(f) if row) - 1  # subtract header
+                call_index = max(call_index, 0)
  
         J_flat = J.ravel().tolist()           # 36 values, row-major
         p_ee_list = p_ee.tolist()             # 3 values
