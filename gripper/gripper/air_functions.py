@@ -256,8 +256,11 @@ def center_of_rotation(air_pressures, engage_threshold = 400):
 
     return round(x, 4), round(y, 4)     # Units in [m]
 
-def score_wedge_by_manipulability(wedge: np.ndarray,q: np.ndarray,
+def score_wedge_by_manipulability(wedge: np.ndarray,
+    q: np.ndarray,
     R_gripper_to_jacobian: np.ndarray,
+    manipulability_threshold: float = 0.04,
+    condition_threshold: float = 20.0,
     save_ellipse_plot: bool = True,
     ellipse_save_path: str | Path = "manipulability_ellipse.png",
     ellipse_scale: float = 0.3,
@@ -277,6 +280,18 @@ def score_wedge_by_manipulability(wedge: np.ndarray,q: np.ndarray,
     R_gripper_to_jacobian : (3, 3) ndarray
         Rotation matrix from gripper_scups_link into the Jacobian (base) frame.
         Applied to both the v and w components of each twist before scoring.
+    
+    manipulability_threshold : float, optional
+        Minimum acceptable Yoshikawa manipulability w = prod(sigma).
+        If w < threshold all weights are zeroed.  Default 0.04.
+        A well-conditioned UR5e mid-workspace has w ≈ 0.08–0.15; values
+        below ~0.04 indicate proximity to a singularity.
+ 
+    condition_threshold : float, optional
+        Maximum acceptable condition number sigma_max / sigma_min of Jv.
+        If cond > threshold all weights are zeroed.  Default 20.0.
+        Complements the Yoshikawa measure: a high condition number means
+        the ellipsoid is very elongated even if its volume is non-zero.
  
     save_ellipse_plot : bool
         If True, compute the manipulability ellipse and save a figure to
@@ -359,6 +374,19 @@ def score_wedge_by_manipulability(wedge: np.ndarray,q: np.ndarray,
         np.ones(wedge.shape[0], dtype=np.float64) if span < 1e-12
         else (raw_scores - s_min) / span
     )
+
+    # checking if it is well-conditioned
+    U, sigma, _ = np.linalg.svd(J[:3, :], full_matrices=False)
+    w    = float(np.prod(sigma))
+    cond = sigma[0] / sigma[-1] if sigma[-1] > 1e-10 else np.inf
+ 
+    if w < manipulability_threshold or cond > condition_threshold:
+        print(
+            f"[score_wedge_by_manipulability] ill-conditioned: "
+            f"w={w:.4f} (min {manipulability_threshold}), "
+            f"cond={cond:.2f} (max {condition_threshold}) — returning zero weights."
+        )
+        weights = np.zeros(wedge.shape[0], dtype=np.float64)
  
     # plot and save the manipulability ellipse
     if save_ellipse_plot:
